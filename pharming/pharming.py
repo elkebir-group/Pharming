@@ -1,16 +1,21 @@
 
 # Created by: L.L. Weber
 # Created on: 2024-02-29 18:40:59
+import os
+import pickle
+from pathlib import Path
 import itertools
 import networkx as nx 
 import numpy as np
 import multiprocessing
-
+import sys
+import time
 from .sti_v2 import STI
 from . import clonelib
 from .tree_merging import ClonalTreeMerging
 from .utils import concat_and_sort, timeit_decorator, get_top_n
-from .dcf_clustering_v2 import DCF_Clustering
+from .dcf_clustering_torch import DCF_Clustering
+from .threshold_analysis import analyze_coclustering_thresholds, filter_stable_snvs
 
 
 class Pharming:
@@ -453,303 +458,903 @@ class Pharming:
     #     )
 
     #     return {i: dcfs[i] for i in range(len(dcfs))}
-
-    def infer_dcfs(self):
-        """Benchmark original and optimized DCF clustering on paired runs.
-
-        Both implementations receive the same data, configuration, and RNG seed in
-        every replicate.  A new clustering object is created for every timed run so
-        that an implementation cannot inherit caches from a previous replicate.
-
-        The method returns the best optimized DCF solution for Pharming to use.
-        """
-        import gc
-        import os
-        import pickle
-        import time
+    def _export_dcf_bootstrap_analysis(
+        self,
+        matrix_norm_boot,
+        normal_sorted_dcfs,
+        boot_sorted_dcfs,
+        output_dir="bootstrap_results",
+        reality_matrix_norm_boot=None,
+    ):
+        """Save DCF tables, co-clustering plots, and ground-truth comparisons."""
         from pathlib import Path
 
+        import matplotlib.pyplot as plt
         import numpy as np
-        import pandas as pd      
-        from .dcf_clustering_v2 import DCF_Clustering as OriginalDCFClustering
-        from .dcf_clustering_v3 import DCF_Clustering as OptimizedDCFClustering
-        print("got everything imported")
-        print("Benchmarking original versus optimized DCF clustering", flush=True)
-        print("THIS IS THEBenchmarking original versus optimized DCF clustering run 2", flush=True)
-        print("*\n*\n*\n*\n*\n")
-        num_replicates = 5
-        benchmark_cores = 1
-        base_seed = 11
-        num_restarts = 18
+        import pandas as pd
+        from scipy.cluster.hierarchy import leaves_list, linkage
+        from scipy.spatial.distance import squareform
 
-        # Similarity thresholds. These affect only the PASS/FAIL summary; all raw
-        # comparison measurements are saved regardless of the thresholds.
-        dcf_atol = 0.02
-        cost_rtol = 0.01
-        ari_threshold = 0.95
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
 
-        results_root = Path(
-            "/home/oriw2/Pharming/pharming_output/old_v_optimized_dcf"
+        matrix_norm_boot = np.asarray(matrix_norm_boot)
+        if reality_matrix_norm_boot is not None:
+            reality_matrix_norm_boot = np.asarray(reality_matrix_norm_boot)
+        normal_sorted_dcfs = np.asarray(normal_sorted_dcfs, dtype=float)
+        boot_sorted_dcfs = np.asarray(boot_sorted_dcfs, dtype=float)
+
+        if matrix_norm_boot.ndim != 4 or matrix_norm_boot.shape[0] != 2:
+            raise ValueError(
+                "matrix_norm_boot must have shape (2, snv_count, snv_count, 2)."
+            )
+        if matrix_norm_boot.shape[-1] != 2:
+            raise ValueError(
+                "The last matrix dimension must contain [different, same] counts."
+            )
+        if matrix_norm_boot.shape[1] != matrix_norm_boot.shape[2]:
+            raise ValueError("The SNV pair dimensions must be square.")
+        if reality_matrix_norm_boot is not None:
+            expected_shape = (*matrix_norm_boot.shape, 2)
+            if reality_matrix_norm_boot.shape != expected_shape:
+                raise ValueError(
+                    "reality_matrix_norm_boot must have shape "
+                    "(2, snv_count, snv_count, 2, 2); the final axes are "
+                    "[predicted different/same, true different/same]."
+                )
+            if not np.array_equal(
+                reality_matrix_norm_boot.sum(axis=-1), matrix_norm_boot
+            ):
+                raise ValueError(
+                    "Ground-truth and ordinary pair counts differ; check missing "
+                    "SNV labels or pair-counting logic."
+                )
+        if normal_sorted_dcfs.ndim != 2 or boot_sorted_dcfs.ndim != 2:
+            raise ValueError(
+                "The sorted DCF arrays must have shape (replicates, clusters)."
+            )
+        if normal_sorted_dcfs.shape[1] != boot_sorted_dcfs.shape[1]:
+            raise ValueError(
+                "Normal and bootstrap runs must have the same number of clusters."
+            )
+
+        snv_count = matrix_norm_boot.shape[1]
+        number_of_clusters = normal_sorted_dcfs.shape[1]
+        dcf_columns = [
+            f"dcf_rank_{rank}_descending"
+            for rank in range(1, number_of_clusters + 1)
+        ]
+
+        normal_dcf_table = pd.DataFrame(
+            normal_sorted_dcfs,
+            columns=dcf_columns,
         )
-        run_dir = results_root / (
-            f"run_{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}"
+        normal_dcf_table.insert(
+            0,
+            "replicate",
+            np.arange(1, len(normal_dcf_table) + 1),
         )
-        run_dir.mkdir(parents=True, exist_ok=False)
-        print(f"Saving benchmark results to: {run_dir}", flush=True)
+        normal_dcf_table.to_csv(
+            output_dir / "normal_sorted_dcfs.csv",
+            index=False,
+        )
 
-        implementations = {
-            "original": OriginalDCFClustering,
-            "optimized": OptimizedDCFClustering,
+        boot_dcf_table = pd.DataFrame(
+            boot_sorted_dcfs,
+            columns=dcf_columns,
+        )
+        boot_dcf_table.insert(
+            0,
+            "replicate",
+            np.arange(1, len(boot_dcf_table) + 1),
+        )
+        boot_dcf_table.to_csv(
+            output_dir / "bootstrap_sorted_dcfs.csv",
+            index=False,
+        )
+
+        normal_counts = matrix_norm_boot[0]
+        boot_counts = matrix_norm_boot[1]
+        valid_normal = normal_counts.sum(axis=2)
+        valid_boot = boot_counts.sum(axis=2)
+
+        normal_rates = np.divide(
+            normal_counts[:, :, 1],
+            valid_normal,
+            out=np.full((snv_count, snv_count), np.nan, dtype=np.float32),
+            where=valid_normal > 0,
+        )
+        boot_rates = np.divide(
+            boot_counts[:, :, 1],
+            valid_boot,
+            out=np.full((snv_count, snv_count), np.nan, dtype=np.float32),
+            where=valid_boot > 0,
+        )
+
+        np.fill_diagonal(normal_rates, 1.0)
+        np.fill_diagonal(boot_rates, 1.0)
+        rate_difference = boot_rates - normal_rates
+
+        # Use one ordering for every heatmap so panels remain comparable.
+        if snv_count > 1:
+            ordering_rates = np.nan_to_num(normal_rates, nan=0.0)
+            ordering_rates = (ordering_rates + ordering_rates.T) / 2.0
+            np.fill_diagonal(ordering_rates, 1.0)
+
+            distance = np.clip(1.0 - ordering_rates, 0.0, 1.0)
+            np.fill_diagonal(distance, 0.0)
+            snv_order = leaves_list(
+                linkage(
+                    squareform(distance, checks=False),
+                    method="average",
+                )
+            )
+        else:
+            snv_order = np.array([0], dtype=int)
+
+        normal_ordered = normal_rates[np.ix_(snv_order, snv_order)]
+        boot_ordered = boot_rates[np.ix_(snv_order, snv_order)]
+        difference_ordered = rate_difference[np.ix_(snv_order, snv_order)]
+
+        figure, axes = plt.subplots(
+            1,
+            3,
+            figsize=(19, 6),
+            constrained_layout=True,
+        )
+
+        normal_image = axes[0].imshow(
+            normal_ordered,
+            vmin=0.0,
+            vmax=1.0,
+            cmap="viridis",
+            interpolation="nearest",
+            aspect="auto",
+        )
+        axes[0].set_title("Normal co-clustering")
+        axes[0].set_xlabel("SNVs")
+        axes[0].set_ylabel("SNVs")
+
+        axes[1].imshow(
+            boot_ordered,
+            vmin=0.0,
+            vmax=1.0,
+            cmap="viridis",
+            interpolation="nearest",
+            aspect="auto",
+        )
+        axes[1].set_title("Bootstrap co-clustering")
+        axes[1].set_xlabel("SNVs")
+        axes[1].set_ylabel("SNVs")
+
+        finite_differences = difference_ordered[
+            np.isfinite(difference_ordered)
+        ]
+        maximum_difference = (
+            float(np.max(np.abs(finite_differences)))
+            if finite_differences.size
+            else 1.0
+        )
+        if maximum_difference == 0.0:
+            maximum_difference = 1.0
+
+        difference_image = axes[2].imshow(
+            difference_ordered,
+            vmin=-maximum_difference,
+            vmax=maximum_difference,
+            cmap="coolwarm",
+            interpolation="nearest",
+            aspect="auto",
+        )
+        axes[2].set_title("Bootstrap minus normal")
+        axes[2].set_xlabel("SNVs")
+        axes[2].set_ylabel("SNVs")
+
+        if snv_count <= 40:
+            positions = np.arange(snv_count)
+            labels = [str(int(snv_id)) for snv_id in snv_order]
+            for axis in axes:
+                axis.set_xticks(positions)
+                axis.set_yticks(positions)
+                axis.set_xticklabels(labels, rotation=90, fontsize=6)
+                axis.set_yticklabels(labels, fontsize=6)
+        else:
+            for axis in axes:
+                axis.set_xticks([])
+                axis.set_yticks([])
+
+        figure.colorbar(
+            normal_image,
+            ax=[axes[0], axes[1]],
+            label="Proportion of runs assigned together",
+            shrink=0.8,
+        )
+        figure.colorbar(
+            difference_image,
+            ax=axes[2],
+            label="Change in co-clustering rate",
+            shrink=0.8,
+        )
+        figure.savefig(
+            output_dir / "coclustering_heatmaps.png",
+            dpi=300,
+            bbox_inches="tight",
+        )
+        plt.close(figure)
+        del normal_ordered, boot_ordered, difference_ordered
+
+        # Plot the median and interquartile range of descending DCF ranks.
+        ranks = np.arange(1, number_of_clusters + 1)
+        normal_median = np.nanmedian(normal_sorted_dcfs, axis=0)
+        normal_lower = np.nanpercentile(normal_sorted_dcfs, 25, axis=0)
+        normal_upper = np.nanpercentile(normal_sorted_dcfs, 75, axis=0)
+        boot_median = np.nanmedian(boot_sorted_dcfs, axis=0)
+        boot_lower = np.nanpercentile(boot_sorted_dcfs, 25, axis=0)
+        boot_upper = np.nanpercentile(boot_sorted_dcfs, 75, axis=0)
+
+        figure, axis = plt.subplots(
+            figsize=(9, 6),
+            constrained_layout=True,
+        )
+        axis.plot(
+            ranks,
+            normal_median,
+            marker="o",
+            linewidth=2,
+            color="#2166ac",
+            label="Normal median",
+        )
+        axis.fill_between(
+            ranks,
+            normal_lower,
+            normal_upper,
+            alpha=0.20,
+            color="#2166ac",
+            label="Normal interquartile range",
+        )
+        axis.plot(
+            ranks,
+            boot_median,
+            marker="o",
+            linewidth=2,
+            color="#b2182b",
+            label="Bootstrap median",
+        )
+        axis.fill_between(
+            ranks,
+            boot_lower,
+            boot_upper,
+            alpha=0.20,
+            color="#b2182b",
+            label="Bootstrap interquartile range",
+        )
+        axis.set_title("DCF distributions by descending rank")
+        axis.set_xlabel("DCF rank, largest to smallest")
+        axis.set_ylabel("DCF")
+        axis.set_xticks(ranks)
+        axis.set_ylim(0.0, 1.05)
+        axis.grid(alpha=0.25)
+        axis.legend()
+        figure.savefig(
+            output_dir / "dcf_rank_distributions.png",
+            dpi=300,
+            bbox_inches="tight",
+        )
+        plt.close(figure)
+
+        arrays = {
+            "matrix_norm_boot": matrix_norm_boot,
+            "normal_sorted_dcfs": normal_sorted_dcfs,
+            "boot_sorted_dcfs": boot_sorted_dcfs,
+            "normal_coclustering_rates": normal_rates,
+            "bootstrap_coclustering_rates": boot_rates,
+            "bootstrap_minus_normal": rate_difference,
+            "snv_order": snv_order,
         }
 
-        def run_once(kind, clustering_class, seed):
-            # Separate generators with the same seed give both implementations the
-            # same initial DCF centers and sampled segments.
-            clustering = clustering_class(
-                rng=np.random.default_rng(seed),
-                nrestarts=num_restarts,
-                cna_restriction=True,
-                iterations=100,
-                nsegs=15,
-                thresh_prop=0.05,
-                max_cn_states=4,
+        if reality_matrix_norm_boot is not None:
+            # Axes: [method, SNV i, SNV j, predicted different/same,
+            #        true different/same].
+            true_different = (
+                reality_matrix_norm_boot[0, :, :, 0, 0]
+                + reality_matrix_norm_boot[0, :, :, 1, 0]
             )
-
-            gc.collect()
-            started = time.perf_counter()
-            result = clustering.run(
-                self.data,
-                k_vals=[self.k],
-                cores=benchmark_cores,
+            true_same = (
+                reality_matrix_norm_boot[0, :, :, 0, 1]
+                + reality_matrix_norm_boot[0, :, :, 1, 1]
             )
-            elapsed = time.perf_counter() - started
+            if np.any((true_different > 0) & (true_same > 0)):
+                raise ValueError("A pair has inconsistent ground-truth labels.")
 
-            if len(result) != 7:
-                raise ValueError(
-                    f"{kind} run() returned {len(result)} values; expected 7"
+            truth_rates = np.full(
+                (snv_count, snv_count), np.nan, dtype=np.float32
+            )
+            truth_rates[true_different > 0] = 0.0
+            truth_rates[true_same > 0] = 1.0
+            np.fill_diagonal(truth_rates, 1.0)
+
+            # Agreement with the true pair classification.
+            normal_accuracy = np.where(
+                truth_rates == 1.0, normal_rates, 1.0 - normal_rates
+            )
+            boot_accuracy = np.where(
+                truth_rates == 1.0, boot_rates, 1.0 - boot_rates
+            )
+            normal_accuracy[np.isnan(truth_rates)] = np.nan
+            boot_accuracy[np.isnan(truth_rates)] = np.nan
+            np.fill_diagonal(normal_accuracy, 1.0)
+            np.fill_diagonal(boot_accuracy, 1.0)
+            accuracy_difference = boot_accuracy - normal_accuracy
+
+            figure, axes = plt.subplots(
+                1, 4, figsize=(24, 6), constrained_layout=True
+            )
+            truth_image = None
+            for axis, values, title in zip(
+                axes[:3],
+                (truth_rates, normal_accuracy, boot_accuracy),
+                (
+                    "Ground-truth co-clustering",
+                    "Normal agreement with truth",
+                    "Bootstrap agreement with truth",
+                ),
+            ):
+                truth_image = axis.imshow(
+                    values[np.ix_(snv_order, snv_order)],
+                    vmin=0.0,
+                    vmax=1.0,
+                    cmap="viridis",
+                    interpolation="nearest",
+                    aspect="auto",
+                )
+                axis.set_title(title)
+                axis.set_xlabel("SNVs")
+                axis.set_ylabel("SNVs")
+
+            difference_image = axes[3].imshow(
+                accuracy_difference[np.ix_(snv_order, snv_order)],
+                vmin=-1.0,
+                vmax=1.0,
+                cmap="coolwarm",
+                interpolation="nearest",
+                aspect="auto",
+            )
+            axes[3].set_title("Bootstrap minus normal accuracy")
+            axes[3].set_xlabel("SNVs")
+            axes[3].set_ylabel("SNVs")
+
+            if snv_count <= 40:
+                positions = np.arange(snv_count)
+                labels = [str(int(snv_id)) for snv_id in snv_order]
+                for axis in axes:
+                    axis.set_xticks(positions)
+                    axis.set_yticks(positions)
+                    axis.set_xticklabels(labels, rotation=90, fontsize=6)
+                    axis.set_yticklabels(labels, fontsize=6)
+            else:
+                for axis in axes:
+                    axis.set_xticks([])
+                    axis.set_yticks([])
+
+            figure.colorbar(
+                truth_image,
+                ax=axes[:3],
+                label="Fraction / agreement rate",
+                shrink=0.8,
+            )
+            figure.colorbar(
+                difference_image,
+                ax=axes[3],
+                label="Change in accuracy",
+                shrink=0.8,
+            )
+            figure.savefig(
+                output_dir / "ground_truth_comparison_heatmaps.png",
+                dpi=300,
+                bbox_inches="tight",
+            )
+            plt.close(figure)
+
+            # Each unordered SNV pair is stored twice, once in each triangle.
+            # The diagonal is uncounted, so divide totals by two.
+            confusion_counts = [
+                reality_matrix_norm_boot[method].sum(
+                    axis=(0, 1), dtype=np.int64
+                ) // 2
+                for method in range(2)
+            ]
+
+            def safe_ratio(numerator, denominator):
+                return float(numerator / denominator) if denominator else np.nan
+
+            performance_rows = []
+            figure, axes = plt.subplots(
+                1, 2, figsize=(10, 4), constrained_layout=True
+            )
+            for method_name, counts, axis in zip(
+                ("normal", "bootstrap"), confusion_counts, axes
+            ):
+                tn, fn = int(counts[0, 0]), int(counts[0, 1])
+                fp, tp = int(counts[1, 0]), int(counts[1, 1])
+                recall = safe_ratio(tp, tp + fn)
+                specificity = safe_ratio(tn, tn + fp)
+
+                performance_rows.append(
+                    {
+                        "method": method_name,
+                        "true_negative": tn,
+                        "false_positive": fp,
+                        "false_negative": fn,
+                        "true_positive": tp,
+                        "pairwise_accuracy": safe_ratio(
+                            tp + tn, tp + tn + fp + fn
+                        ),
+                        "precision": safe_ratio(tp, tp + fp),
+                        "recall": recall,
+                        "specificity": specificity,
+                        "balanced_accuracy": (
+                            recall + specificity
+                        ) / 2,
+                    }
                 )
 
-            norm_cost, dcfs, cna_trees, clusters, snv_trees, raw_cost, num_snvs = result
-            return {
-                "kind": kind,
-                "elapsed_seconds": float(elapsed),
-                "norm_cost": float(norm_cost),
-                "raw_cost": float(raw_cost),
-                "num_snvs": int(num_snvs),
-                "dcfs": np.asarray(dcfs, dtype=float),
-                "dcfs_sorted": np.sort(np.asarray(dcfs, dtype=float)),
-                "clusters": clusters,
-                "cna_trees": cna_trees,
-                "snv_trees": snv_trees,
-            }
+                # Rows are true classes; columns are predicted classes.
+                display_counts = counts.T
+                row_totals = display_counts.sum(axis=1, keepdims=True)
+                display_rates = np.divide(
+                    display_counts,
+                    row_totals,
+                    out=np.zeros((2, 2), dtype=float),
+                    where=row_totals > 0,
+                )
+                image = axis.imshow(
+                    display_rates, vmin=0, vmax=1, cmap="Blues"
+                )
+                axis.set_title(method_name.capitalize())
+                axis.set_xlabel("Predicted pair")
+                axis.set_ylabel("True pair")
+                axis.set_xticks((0, 1))
+                axis.set_yticks((0, 1))
+                axis.set_xticklabels(("different", "same"))
+                axis.set_yticklabels(("different", "same"))
 
-        def assignment_vector(cluster_assignments):
-            """Return one cluster label per SNV; -1 means unassigned."""
-            labels = np.full(self.data.m, -1, dtype=np.int64)
-            for segment_assignments in cluster_assignments.values():
-                for snv, cluster in segment_assignments.items():
-                    labels[int(snv)] = int(cluster)
-            return labels
+                for true_class in range(2):
+                    for predicted_class in range(2):
+                        axis.text(
+                            predicted_class,
+                            true_class,
+                            f"{display_rates[true_class, predicted_class]:.1%}\n"
+                            f"(n={display_counts[true_class, predicted_class]:,})",
+                            ha="center",
+                            va="center",
+                            color=(
+                                "white"
+                                if display_rates[
+                                    true_class, predicted_class
+                                ] > 0.5
+                                else "black"
+                            ),
+                        )
 
-        def comb2(values):
-            values = np.asarray(values, dtype=np.int64)
-            return np.sum(values * (values - 1) // 2, dtype=np.int64)
-
-        def adjusted_rand_index(labels_a, labels_b):
-            """Label-permutation-invariant clustering agreement, without sklearn."""
-            labels_a = np.asarray(labels_a)
-            labels_b = np.asarray(labels_b)
-            keep = (labels_a >= 0) & (labels_b >= 0)
-            labels_a = labels_a[keep]
-            labels_b = labels_b[keep]
-
-            n = labels_a.size
-            if n < 2:
-                return float("nan"), int(n)
-
-            _, a_inverse = np.unique(labels_a, return_inverse=True)
-            _, b_inverse = np.unique(labels_b, return_inverse=True)
-            contingency = np.zeros(
-                (a_inverse.max() + 1, b_inverse.max() + 1),
-                dtype=np.int64,
+            figure.colorbar(
+                image,
+                ax=axes,
+                label="Rate within true class",
+                shrink=0.8,
             )
-            np.add.at(contingency, (a_inverse, b_inverse), 1)
-
-            total_pairs = n * (n - 1) / 2.0
-            same_both = float(comb2(contingency.ravel()))
-            same_a = float(comb2(contingency.sum(axis=1)))
-            same_b = float(comb2(contingency.sum(axis=0)))
-            expected = same_a * same_b / total_pairs
-            maximum = 0.5 * (same_a + same_b)
-            denominator = maximum - expected
-
-            if abs(denominator) < 1e-15:
-                ari = 1.0 if np.array_equal(a_inverse, b_inverse) else 0.0
-            else:
-                ari = (same_both - expected) / denominator
-            return float(ari), int(n)
-
-        def save_pickle(name, value):
-            destination = run_dir / name
-            temporary = run_dir / f".{name}.tmp"
-            with temporary.open("wb") as output_file:
-                pickle.dump(value, output_file, protocol=pickle.HIGHEST_PROTOCOL)
-            os.replace(temporary, destination)
-
-        comparison_rows = []
-        all_results = []
-        optimized_results = []
-
-        for replicate_id in range(num_replicates):
-            seed = base_seed + replicate_id
-
-            # Alternate order to reduce systematic first-run/cache-temperature bias.
-            order = (
-                ["original", "optimized"]
-                if replicate_id % 2 == 0
-                else ["optimized", "original"]
+            figure.savefig(
+                output_dir / "ground_truth_confusion_matrices.png",
+                dpi=300,
+                bbox_inches="tight",
+            )
+            plt.close(figure)
+            pd.DataFrame(performance_rows).to_csv(
+                output_dir / "ground_truth_pairwise_metrics.csv",
+                index=False,
             )
 
-            paired = {}
-            for kind in order:
+            arrays.update(
+                reality_matrix_norm_boot=reality_matrix_norm_boot,
+                ground_truth_coclustering=truth_rates,
+                normal_truth_accuracy=normal_accuracy,
+                bootstrap_truth_accuracy=boot_accuracy,
+                bootstrap_minus_normal_accuracy=accuracy_difference,
+                normal_confusion_counts=confusion_counts[0],
+                bootstrap_confusion_counts=confusion_counts[1],
+            )
+
+        np.savez_compressed(
+            output_dir / "bootstrap_analysis_arrays.npz", **arrays
+        )
+
+        print(f"Bootstrap analysis saved in: {output_dir.resolve()}")
+
+        result = {
+            "normal_rates": normal_rates,
+            "boot_rates": boot_rates,
+            "rate_difference": rate_difference,
+            "snv_order": snv_order,
+        }
+        if reality_matrix_norm_boot is not None:
+            result.update(
+                truth_rates=truth_rates,
+                normal_truth_accuracy=normal_accuracy,
+                bootstrap_truth_accuracy=boot_accuracy,
+                accuracy_difference=accuracy_difference,
+            )
+        return result
+
+    def infer_dcfs(self):
+            import numpy as np
+            import pandas as pd
+            import os
+            import sys
+            import pickle
+            from pathlib import Path
+
+            print("infer_dcfs: consolidated restarts version")
+            start_time = time.perf_counter()
+
+            num_normal_replicates    = 1
+            num_bootstrap_replicates = 5
+            num_runs_per_replicate   = 10
+            snv_count = self.data.m
+
+            # Create a distinct directory so a new run cannot overwrite an older one.
+            results_root = Path(
+                "/home/oriw2/Pharming/pharming_output/bootstrap_results"
+            )
+            run_dir = results_root / (
+                f"run_{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}"
+            )
+            run_dir.mkdir(parents=True, exist_ok=False)
+            print(f"Saving results to: {run_dir}", flush=True)
+
+            def save_replicate(kind, replicate_id, result, cell_indices=None):
+                """Save one completed replicate without leaving a partial .pkl file."""
+                destination = run_dir / f"{kind}_{replicate_id + 1:02d}.pkl"
+                temporary   = run_dir / f".{destination.name}.tmp"
+
+                saved_result = dict(result)
+                saved_result["replicate_id"] = replicate_id
+                saved_result["k"] = self.k
+
+                if cell_indices is not None:
+                    saved_result["cell_indices"] = np.asarray(cell_indices)
+
+                with temporary.open("wb") as file:
+                    pickle.dump(saved_result, file, protocol=pickle.HIGHEST_PROTOCOL)
+
+                os.replace(temporary, destination)
+                print(f"Saved {destination}", flush=True)
+
+            print("start dcf", flush=True)
+            dcf_clust = DCF_Clustering(
+                rng=self.rng,
+                nrestarts=18,
+                cna_restriction=1,
+            )
+
+            def best_of_n_runs(data, n_runs, label="", segs=None):
+                """Call run() n_runs times on the same data and return the result
+                with the lowest norm cost (result[0], lower = better).
+
+                Each call to run() manages its own pool lifecycle, performs all
+                restarts on sampled segments, refits the best on all segments, and
+                returns run()'s standard 7-tuple.  The winner is selected on
+                full-segment cost, not sampled-segment cost.
+                """
+                best_result = None
+                best_cost   = np.inf
+                for run_idx in range(n_runs):
+                    result = dcf_clust.run(
+                        data,
+                        k_vals=[self.k],
+                        cores=2,
+                        segs=segs,
+                    )
+                    cost = result[0]
+                    if cost < best_cost:
+                        best_cost   = cost
+                        best_result = result
+                    print(
+                        f"  {label} run {run_idx + 1}/{n_runs}: "
+                        f"norm_cost={cost:.6f}"
+                        + (" [best so far]" if cost == best_cost else ""),
+                        flush=True,
+                    )
+                return best_result
+
+            normal_replicates  = []
+            normal_sorted_dcfs = []
+
+            matrix_norm_boot = np.zeros(
+                (2, snv_count, snv_count, 2),
+                dtype=np.uint16,
+            )
+            reality_matrix_norm_boot = np.zeros(
+                (2, snv_count, snv_count, 2, 2),
+                dtype=np.uint16,
+            )
+
+            # ------------------------------------------------------------
+            # Full-data replicates
+            # ------------------------------------------------------------
+            for replicate_id in range(num_normal_replicates):
                 print(
-                    f"Replicate {replicate_id + 1}/{num_replicates}: {kind}",
+                    f"Normal replicate {replicate_id + 1}/{num_normal_replicates}",
                     flush=True,
                 )
-                paired[kind] = run_once(kind, implementations[kind], seed)
 
-            original = paired["original"]
-            optimized = paired["optimized"]
-            optimized_results.append(optimized)
-
-            if original["dcfs_sorted"].shape == optimized["dcfs_sorted"].shape:
-                dcf_abs_diff = np.abs(
-                    original["dcfs_sorted"] - optimized["dcfs_sorted"]
+                like, dcfs, _, clusters, _, _, _ = best_of_n_runs(
+                    self.data,
+                    num_runs_per_replicate,
+                    label=f"normal-{replicate_id + 1}",
                 )
-                dcf_mean_abs_diff = float(np.mean(dcf_abs_diff))
-                dcf_max_abs_diff = float(np.max(dcf_abs_diff))
-                dcfs_close = bool(
-                    np.allclose(
-                        original["dcfs_sorted"],
-                        optimized["dcfs_sorted"],
-                        rtol=0.0,
-                        atol=dcf_atol,
-                    )
+
+                dcfs          = np.asarray(dcfs, dtype=float)
+                dcf_order     = np.argsort(-dcfs)
+                dcfs_sorted   = dcfs[dcf_order]
+                cluster_to_rank = {
+                    int(cluster_id): rank
+                    for rank, cluster_id in enumerate(dcf_order, start=1)
+                }
+
+                normal_result = {
+                    "like": like,
+                    "dcfs": dcfs,
+                    "dcfs_sorted": dcfs_sorted,
+                    "cluster_to_rank": cluster_to_rank,
+                    "clusters": clusters,
+                }
+                normal_replicates.append(normal_result)
+                normal_sorted_dcfs.append(dcfs_sorted)
+                save_replicate("normal", replicate_id, normal_result)
+
+                print(
+                    f"Normal replicate {replicate_id + 1} done: "
+                    f"norm_cost={like:.6f}, sorted DCFs={dcfs_sorted}",
+                    flush=True,
                 )
-            else:
-                dcf_mean_abs_diff = float("nan")
-                dcf_max_abs_diff = float("nan")
-                dcfs_close = False
 
-            cost_abs_diff = abs(original["norm_cost"] - optimized["norm_cost"])
-            cost_scale = max(abs(original["norm_cost"]), 1e-12)
-            cost_relative_diff = cost_abs_diff / cost_scale
-            costs_close = bool(cost_relative_diff <= cost_rtol)
+            # ------------------------------------------------------------
+            # Cell-bootstrap replicates
+            # ------------------------------------------------------------
+            boot_replicates  = []
+            boot_sorted_dcfs = []
 
-            ari, compared_snvs = adjusted_rand_index(
-                assignment_vector(original["clusters"]),
-                assignment_vector(optimized["clusters"]),
+            for bootstrap_id in range(num_bootstrap_replicates):
+                print(
+                    f"Bootstrap replicate {bootstrap_id + 1}/{num_bootstrap_replicates}",
+                    flush=True,
+                )
+
+                indices = self.rng.choice(
+                    self.data.N,
+                    size=self.data.N,
+                    replace=True,
+                )
+                bootstrap_data = self.data.resample_cells(indices)
+
+                like, dcfs, _, clusters, _, _, _ = best_of_n_runs(
+                    bootstrap_data,
+                    num_runs_per_replicate,
+                    label=f"bootstrap-{bootstrap_id + 1}",
+                )
+
+                dcfs          = np.asarray(dcfs, dtype=float)
+                dcf_order     = np.argsort(-dcfs)
+                dcfs_sorted   = dcfs[dcf_order]
+                cluster_to_rank = {
+                    int(cluster_id): rank
+                    for rank, cluster_id in enumerate(dcf_order, start=1)
+                }
+
+                boot_result = {
+                    "like": like,
+                    "dcfs": dcfs,
+                    "dcfs_sorted": dcfs_sorted,
+                    "cluster_to_rank": cluster_to_rank,
+                    "clusters": clusters,
+                }
+                boot_replicates.append(boot_result)
+                boot_sorted_dcfs.append(dcfs_sorted)
+                save_replicate(
+                    "bootstrap", bootstrap_id, boot_result, cell_indices=indices
+                )
+
+                print(
+                    f"Bootstrap replicate {bootstrap_id + 1} done: "
+                    f"norm_cost={like:.6f}, sorted DCFs={dcfs_sorted}",
+                    flush=True,
+                )
+
+            # ------------------------------------------------------------
+            # Ground-truth cluster labels
+            # ------------------------------------------------------------
+            gt_mutclust_data = pd.read_csv(
+                "/home/oriw2/Pharming/n1000_c0.25_e0.035/mutclust_gt.csv"
             )
-            assignments_close = bool(np.isfinite(ari) and ari >= ari_threshold)
-
-            speedup = (
-                original["elapsed_seconds"] / optimized["elapsed_seconds"]
-                if optimized["elapsed_seconds"] > 0
-                else float("inf")
-            )
-            passed = dcfs_close and costs_close and assignments_close
-
-            row = {
-                "replicate": replicate_id + 1,
-                "seed": seed,
-                "original_dcfs": original["dcfs"].tolist(),
-                "optimized_dcfs": optimized["dcfs"].tolist(),
-                "original_dcfs_sorted": original["dcfs_sorted"].tolist(),
-                "optimized_dcfs_sorted": optimized["dcfs_sorted"].tolist(),
-                "original_seconds": original["elapsed_seconds"],
-                "optimized_seconds": optimized["elapsed_seconds"],
-                "speedup": speedup,
-                "original_norm_cost": original["norm_cost"],
-                "optimized_norm_cost": optimized["norm_cost"],
-                "cost_absolute_difference": cost_abs_diff,
-                "cost_relative_difference": cost_relative_diff,
-                "dcf_mean_absolute_difference": dcf_mean_abs_diff,
-                "dcf_max_absolute_difference": dcf_max_abs_diff,
-                "assignment_ari": ari,
-                "compared_snvs": compared_snvs,
-                "similarity_pass": passed,
+            gt_mutclust = {
+                int(row["mutation"]): int(row["cluster"])
+                for _, row in gt_mutclust_data.iterrows()
             }
-            comparison_rows.append(row)
-            all_results.append({
-                "replicate": replicate_id + 1,
-                "seed": seed,
-                "original": original,
-                "optimized": optimized,
-                "comparison": row,
-            })
 
-            print(
-                f"  original={original['elapsed_seconds']:.3f}s, "
-                f"optimized={optimized['elapsed_seconds']:.3f}s, "
-                f"speedup={speedup:.2f}x",
-                flush=True,
+            # ------------------------------------------------------------
+            # Pairwise normal co-clustering counts
+            # ------------------------------------------------------------
+            for normal_rep in normal_replicates:
+                for snv_i in range(snv_count):
+                    segment_i = self.data.snv_to_seg[snv_i]
+                    cluster_i = normal_rep["clusters"].get(segment_i, {}).get(snv_i)
+                    real_cluster_i = gt_mutclust[snv_i]
+                    if cluster_i is None:
+                        continue
+
+                    for snv_j in range(snv_i + 1, snv_count):
+                        segment_j = self.data.snv_to_seg[snv_j]
+                        cluster_j = normal_rep["clusters"].get(segment_j, {}).get(snv_j)
+                        real_cluster_j = gt_mutclust[snv_j]
+                        if cluster_j is None:
+                            continue
+
+                        same_cluster   = int(cluster_i == cluster_j)
+                        reality_cluster = int(real_cluster_i == real_cluster_j)
+
+                        matrix_norm_boot[0, snv_i, snv_j, same_cluster] += 1
+                        matrix_norm_boot[0, snv_j, snv_i, same_cluster] += 1
+                        reality_matrix_norm_boot[0, snv_i, snv_j, same_cluster, reality_cluster] += 1
+                        reality_matrix_norm_boot[0, snv_j, snv_i, same_cluster, reality_cluster] += 1
+
+            # ------------------------------------------------------------
+            # Pairwise bootstrap co-clustering counts
+            # ------------------------------------------------------------
+            for boot_rep in boot_replicates:
+                for snv_i in range(snv_count):
+                    segment_i = self.data.snv_to_seg[snv_i]
+                    cluster_i = boot_rep["clusters"].get(segment_i, {}).get(snv_i)
+                    real_cluster_i = gt_mutclust[snv_i]
+                    if cluster_i is None:
+                        continue
+
+                    for snv_j in range(snv_i + 1, snv_count):
+                        segment_j = self.data.snv_to_seg[snv_j]
+                        cluster_j = boot_rep["clusters"].get(segment_j, {}).get(snv_j)
+                        real_cluster_j = gt_mutclust[snv_j]
+                        if cluster_j is None:
+                            continue
+
+                        same_cluster   = int(cluster_i == cluster_j)
+                        reality_cluster = int(real_cluster_i == real_cluster_j)
+
+                        matrix_norm_boot[1, snv_i, snv_j, same_cluster] += 1
+                        matrix_norm_boot[1, snv_j, snv_i, same_cluster] += 1
+                        reality_matrix_norm_boot[1, snv_i, snv_j, same_cluster, reality_cluster] += 1
+                        reality_matrix_norm_boot[1, snv_j, snv_i, same_cluster, reality_cluster] += 1
+
+            # ------------------------------------------------------------
+            # Export and finalise
+            # ------------------------------------------------------------
+            normal_sorted_dcfs = np.asarray(normal_sorted_dcfs, dtype=float)
+            boot_sorted_dcfs   = np.asarray(boot_sorted_dcfs,   dtype=float)
+
+            export_result  = self._export_dcf_bootstrap_analysis(
+                matrix_norm_boot=matrix_norm_boot,
+                normal_sorted_dcfs=normal_sorted_dcfs,
+                boot_sorted_dcfs=boot_sorted_dcfs,
+                output_dir=str(run_dir),
+                reality_matrix_norm_boot=reality_matrix_norm_boot,
             )
-            print(
-                f"  original DCFs:        {original['dcfs']}",
-                flush=True,
-            )
-            print(
-                f"  optimized DCFs:       {optimized['dcfs']}",
-                flush=True,
-            )
-            print(
-                f"  original DCFs sorted: {original['dcfs_sorted']}",
-                flush=True,
-            )
-            print(
-                f"  optimized DCFs sorted:{optimized['dcfs_sorted']}",
-                flush=True,
-            )
-            print(
-                f"  max DCF difference={dcf_max_abs_diff:.6f}, "
-                f"cost relative difference={cost_relative_diff:.3%}, "
-                f"assignment ARI={ari:.6f}, "
-                f"similarity={'PASS' if passed else 'FAIL'}",
-                flush=True,
+            
+            # ------------------------------------------------------------
+            # Find stable SNVs from bootstrap co-clustering
+            # ------------------------------------------------------------
+            threshold_result = analyze_coclustering_thresholds(
+                boot_rates=export_result["boot_rates"],
+                snv_order=export_result["snv_order"],
+                boot_replicates=boot_replicates,  # already in memory
+                output_dir=str(run_dir),
             )
 
-            save_pickle(
-                f"paired_replicate_{replicate_id + 1:02d}.pkl",
-                all_results[-1],
+            stable_mask = threshold_result['stable_mask']
+            stable_indices = np.where(stable_mask)[0]
+            snv_order      = threshold_result['snv_order']
+            boot_rates     = threshold_result['boot_rates']
+            print(f"Stable SNVs: {stable_mask.sum()} / {len(stable_mask)}")
+            
+            # ------------------------------------------------------------
+            # Plot stable SNV co-clustering heatmap
+            # ------------------------------------------------------------
+            stable_set            = set(stable_indices.tolist())
+            stable_order          = np.array([s for s in snv_order if s in stable_set])
+            old_to_new            = {old: new for new, old in enumerate(stable_indices)}
+            stable_order_remapped = np.array([old_to_new[s] for s in stable_order])
+
+            stable_matrix  = boot_rates[np.ix_(stable_indices, stable_indices)]
+            ordered_matrix = stable_matrix[np.ix_(stable_order_remapped, stable_order_remapped)]
+
+            import matplotlib.pyplot as plt
+            fig, ax = plt.subplots(figsize=(7, 6), constrained_layout=True)
+            img = ax.imshow(ordered_matrix, vmin=0.0, vmax=1.0, cmap="viridis",
+                            interpolation="nearest", aspect="auto")
+            ax.set_title(
+                f"Bootstrap co-clustering — stable SNVs only\n"
+                f"({stable_mask.sum()} / {len(stable_mask)} SNVs retained)"
             )
+            ax.set_xlabel("SNVs")
+            ax.set_ylabel("SNVs")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            fig.colorbar(img, ax=ax, label="Proportion of runs assigned together",
+                         shrink=0.8)
+            fig.savefig(run_dir / "stable_snv_heatmap.png", dpi=300,
+                        bbox_inches="tight")
+            plt.close(fig)
 
-        summary = pd.DataFrame(comparison_rows)
-        summary.to_csv(run_dir / "benchmark_summary.csv", index=False)
-        save_pickle("all_benchmark_results.pkl", all_results)
+            # ------------------------------------------------------------
+            # Rerun DeCiFer on stable SNVs to get clean DCF estimates
+            # ------------------------------------------------------------
+            
+            # Filter data to stable SNVs
+            filtered_data = filter_stable_snvs(self.data, stable_indices)
 
-        original_median = float(summary["original_seconds"].median())
-        optimized_median = float(summary["optimized_seconds"].median())
-        median_speedup = original_median / optimized_median
-        passed_replicates = int(summary["similarity_pass"].sum())
+            # Rerun DeCiFer on stable SNVs with fixed k
+            print("running decifer on only stable indices")
+            # dcf_clust = DCF_Clustering(
+            #     rng=self.rng,
+            #     nrestarts=18,
+            #     cna_restriction=1,
+            # )
+            stable_like, stable_dcfs, _, stable_clusters, _, _, _ = best_of_n_runs(
+                    filtered_data,
+                    num_runs_per_replicate,
+                    label="stable-refit",
+                )
 
-        print("\nBenchmark summary", flush=True)
-        print(f"  Original median time:  {original_median:.3f}s", flush=True)
-        print(f"  Optimized median time: {optimized_median:.3f}s", flush=True)
-        print(f"  Median speedup:        {median_speedup:.2f}x", flush=True)
-        print(
-            f"  Similarity passes:     {passed_replicates}/{num_replicates}",
-            flush=True,
-        )
-        print(f"  Results: {run_dir}", flush=True)
+            print(f"Stable refit DCFs: {np.round(stable_dcfs, 3)}")
 
-        # Continue Pharming with the lowest-cost optimized replicate. Do not call
-        # sys.exit(), and return the dictionary expected by fit().
-        best_optimized = min(optimized_results, key=lambda item: item["norm_cost"])
-        return {
-            cluster_id: float(dcf)
-            for cluster_id, dcf in enumerate(best_optimized["dcfs"])
-        }
+            self.delta = stable_dcfs
 
+            self.matrix_norm_boot         = matrix_norm_boot
+            self.normal_sorted_dcfs       = normal_sorted_dcfs
+            self.boot_sorted_dcfs         = boot_sorted_dcfs
+            self.reality_matrix_norm_boot = reality_matrix_norm_boot
+            
+            # ------------------------------------------------------------
+            # Compare DCF estimates against ground truth
+            # ------------------------------------------------------------
+            ground_truth_dcfs = np.array([1.0, 0.745, 0.339, 0.255, 0.143])
+
+            # Sort all DCF arrays descending for comparison
+            normal_dcfs_sorted = np.sort(normal_sorted_dcfs[0])[::-1]
+            stable_dcfs_sorted = np.sort(stable_dcfs)[::-1]
+
+            normal_mae = float(np.mean(np.abs(normal_dcfs_sorted - ground_truth_dcfs)))
+            stable_mae = float(np.mean(np.abs(stable_dcfs_sorted - ground_truth_dcfs)))
+            improvement = (normal_mae - stable_mae) / normal_mae * 100
+
+            print(f"\nDCF comparison vs ground truth:")
+            print(f"  Ground truth DCFs : {np.round(ground_truth_dcfs, 3)}")
+            print(f"  Normal run DCFs   : {np.round(normal_dcfs_sorted, 3)}")
+            print(f"  Stable refit DCFs : {np.round(stable_dcfs_sorted, 3)}")
+            print(f"  Normal MAE        : {normal_mae:.4f}")
+            print(f"  Stable MAE        : {stable_mae:.4f}")
+            print(f"  Improvement       : {improvement:.1f}%")
+
+            # Save to file
+            with open(run_dir / "dcf_comparison.txt", "w") as f:
+                f.write(f"Ground truth DCFs : {ground_truth_dcfs.tolist()}\n")
+                f.write(f"Normal run DCFs   : {normal_dcfs_sorted.tolist()}\n")
+                f.write(f"Stable refit DCFs : {stable_dcfs_sorted.tolist()}\n")
+                f.write(f"Normal MAE        : {normal_mae:.4f}\n")
+                f.write(f"Stable MAE        : {stable_mae:.4f}\n")
+                f.write(f"Improvement       : {improvement:.1f}%\n")
+            
+            elapsed_time = time.perf_counter() - start_time
+            print("Bootstrap consensus DCFs:", self.delta)
+            print(f"Executed in {elapsed_time:.4f} seconds")
+            # sys.exit()
+    
     def preprocess(self, seg_list, delta):
 
         if self.cores <= 1:
@@ -796,8 +1401,8 @@ class Pharming:
         
         print("Plowing the field.... ")
         if self.delta is None:
-            self.delta = self.infer_dcfs()
-        sys.exit()
+            self.infer_dcfs()
+        # sys.exit()
         if Tm is not None:
             scriptTm = [Tm]
             for T_m in scriptTm:

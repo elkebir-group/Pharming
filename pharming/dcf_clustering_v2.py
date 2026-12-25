@@ -76,6 +76,7 @@ class DCF_Clustering:
     def __init__(self, nrestarts=25,  seed=1026, verbose=False, cna_restriction=True, 
                  rng=None, iterations=100, nsegs=15, thresh_prop= 0.05,
                   max_cn_states=4 ):
+        print("IF THIS PRINTS STILL IN OLD DCF ALGORITHM")
         self.nrestarts =nrestarts 
         self.max_cn_states= max_cn_states
         if rng is None:
