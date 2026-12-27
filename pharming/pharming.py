@@ -1313,7 +1313,7 @@ class Pharming:
 
             print(f"Stable refit DCFs: {np.round(stable_dcfs, 3)}")
 
-            self.delta = stable_dcfs
+            self.delta = {i: dcfs[i] for i in range(len(dcfs))}
 
             self.matrix_norm_boot         = matrix_norm_boot
             self.normal_sorted_dcfs       = normal_sorted_dcfs
